@@ -1717,57 +1717,17 @@ int CheckWormArenaDescriptor(struct WormArenaDescriptor* descriptor)
 
 // Queues
 
-static ATOMIC(uint64_t)* TakePosition(struct WormArena* arena, struct WormArenaCollection* queue, ATOMIC(uint64_t)* counter, int busy, uint64_t* result)
-{
-  uint64_t mask;
-  uint64_t value;
-  uint64_t position;
-  ATOMIC(uint64_t)* slot;
-  ATOMIC(uint64_t)* slots;
-
-  // The value of the slot is the whole state of it: a producer needs it empty,
-  // a consumer needs it filled, and the counter is only a hint where to look
-
-  slots    = (ATOMIC(uint64_t)*)(arena->hole->memory + queue->offset);
-  mask     = queue->count - 1;
-  position = atomic_load_explicit(counter, memory_order_relaxed);
-
-  while (1)
-  {
-    slot  = slots + (position & mask);
-    value = atomic_load_explicit(slot, memory_order_acquire);
-
-    if ((value != WORM_SLOT_EMPTY) == busy)
-    {
-      if (atomic_compare_exchange_weak_explicit(counter, &position, position + 1, memory_order_relaxed, memory_order_relaxed))
-      {
-        *result = position;
-        return slot;
-      }
-
-      // The position has been taken by somebody else and reloaded by the exchange
-      continue;
-    }
-
-    if (position == atomic_load_explicit(counter, memory_order_relaxed))
-    {
-      // Full for a producer, empty for a consumer, and the counter is where it was
-      return NULL;
-    }
-
-    position = atomic_load_explicit(counter, memory_order_relaxed);
-  }
-}
-
 int PushWormArenaQueue(struct WormArena* arena, struct WormArenaCollection* queue, struct WormArenaDescriptor* descriptor)
 {
   int result;
   uint32_t collection;
   uint32_t number;
+  uint64_t mask;
   uint64_t token;
   uint64_t value;
   uint64_t position;
   ATOMIC(uint64_t)* slot;
+  ATOMIC(uint64_t)* slots;
 
   if ((arena         == NULL) ||
       (queue         == NULL) ||
@@ -1800,40 +1760,105 @@ int PushWormArenaQueue(struct WormArena* arena, struct WormArenaCollection* queu
 
   atomic_fetch_or_explicit(&descriptor->block->holders, WORM_HOLDER_QUEUE, memory_order_relaxed);
 
+  // The slot is reserved before the tail moves past it, so no position is ever taken while its slot
+  // still looks free: a consumer that finds the slot at the head empty can trust the queue to be empty.
+  // Taking the tail first left that look to a producer that had taken a position and not yet reserved
+  // it, and a consumer gave up there; when that producer died, or slept while the ring came round and
+  // another one took the slot, the head stayed a round behind the tail for good
+
+  slots  = (ATOMIC(uint64_t)*)(arena->hole->memory + queue->offset);
+  mask   = queue->count - 1;
   result = -ENOBUFS;
-  slot   = TakePosition(arena, queue, &queue->tail, 0, &position);
 
-  if (slot != NULL)
+  while (1)
   {
-    value  = WORM_SLOT_EMPTY;
-    token  = WORM_SLOT_RESERVE(position, arena->entity->number);
-    result = -EAGAIN;
+    position = atomic_load_explicit(&queue->tail, memory_order_acquire);
+    slot     = slots + (position & mask);
+    value    = atomic_load_explicit(slot, memory_order_acquire);
 
-    if (atomic_compare_exchange_strong_explicit(slot, &value, token, memory_order_acquire, memory_order_relaxed))
+    if (WORM_SLOT_RESERVED(value))
     {
-      // From here on the slot carries our entity, so a consumer running into it can
-      // ask the lease whether we are still around to fill it in. And the reservation
-      // is a token to be given back rather than a place to write to: a peer slow
-      // enough to lose its lease finds the slot taken away and its position long
-      // behind the head, so publishing by a plain store would put a message where
-      // nobody will ever look and hold the block for good
-
-      if (atomic_compare_exchange_strong_explicit(slot, &token, WORM_SLOT(collection, number), memory_order_release, memory_order_relaxed))
+      if (WORM_SLOT_FOR(value, position))
       {
-        // Nothing is counted here: a slot carries a block that has no name, so it
-        // changes no set anybody looks things up in, and a consumer learns of the
-        // message from the doorbell and from the slot itself
-
-        return 0;
+        // Reserved for this very position by a producer that has not moved the tail on yet, alive or
+        // not: the tail is moved on for it, and its slot is left to it or to a consumer
+        atomic_compare_exchange_strong_explicit(&queue->tail, &position, position + 1, memory_order_release, memory_order_relaxed);
+        continue;
       }
 
-      // The token is gone, which means we have been taken for dead and everything we
-      // were holding has already been given back on our behalf, the hold of the queue
-      // and the block itself included. There is nothing here left to undo, and the
-      // descriptor of the caller does not stand for anything any more
+      if (IsEntityAlive(arena, WORM_SLOT_ENTITY(value)))
+      {
+        // A reservation made on a tail read too late, its producer gives it back in a moment
+        result = -EAGAIN;
+        break;
+      }
 
+      // Its producer is gone before giving it back
+      atomic_compare_exchange_strong_explicit(slot, &value, WORM_SLOT_EMPTY, memory_order_release, memory_order_relaxed);
+      continue;
+    }
+
+    if (value != WORM_SLOT_EMPTY)
+    {
+      if (position == atomic_load_explicit(&queue->tail, memory_order_acquire))
+      {
+        // A message of the round before is still there: the queue is full
+        break;
+      }
+
+      continue;
+    }
+
+    value = WORM_SLOT_EMPTY;
+    token = WORM_SLOT_RESERVE(position, arena->entity->number);
+
+    if (!atomic_compare_exchange_strong_explicit(slot, &value, token, memory_order_acquire, memory_order_relaxed))
+    {
+      // Another producer has been quicker
+      continue;
+    }
+
+    value = position;
+
+    if ((!atomic_compare_exchange_strong_explicit(&queue->tail, &value, position + 1, memory_order_release, memory_order_relaxed)) &&
+        (atomic_load_explicit(&queue->head, memory_order_acquire) > position))
+    {
+      // The tail was read too late: the slot is free because the message of that position has been
+      // taken already, and the reservation is given back. Otherwise the tail has been moved on for it
+      value = token;
+
+      if (atomic_compare_exchange_strong_explicit(slot, &value, WORM_SLOT_EMPTY, memory_order_release, memory_order_relaxed))
+      {
+        //
+        continue;
+      }
+
+      // The token is gone: we have been taken for dead, see below
       return -EOWNERDEAD;
     }
+
+    // From here on the slot carries our entity, so a consumer running into it can
+    // ask the lease whether we are still around to fill it in. And the reservation
+    // is a token to be given back rather than a place to write to: a peer slow
+    // enough to lose its lease finds the slot taken away and its position long
+    // behind the head, so publishing by a plain store would put a message where
+    // nobody will ever look and hold the block for good
+
+    if (atomic_compare_exchange_strong_explicit(slot, &token, WORM_SLOT(collection, number), memory_order_release, memory_order_relaxed))
+    {
+      // Nothing is counted here: a slot carries a block that has no name, so it
+      // changes no set anybody looks things up in, and a consumer learns of the
+      // message from the doorbell and from the slot itself
+
+      return 0;
+    }
+
+    // The token is gone, which means we have been taken for dead and everything we
+    // were holding has already been given back on our behalf, the hold of the queue
+    // and the block itself included. There is nothing here left to undo, and the
+    // descriptor of the caller does not stand for anything any more
+
+    return -EOWNERDEAD;
   }
 
   if (atomic_fetch_sub_explicit(&descriptor->block->counts[0], 1, memory_order_relaxed) == 1)
@@ -1900,17 +1925,27 @@ struct WormArenaDescriptor* PopWormArenaQueue(struct WormArena* arena, struct Wo
     {
       if (IsEntityAlive(arena, WORM_SLOT_ENTITY(value)))
       {
-        // The producer is there and is about to fill the slot in, it is a matter
-        // of a few instructions and not of ours to wait for
+        // The producer is there and is about to fill the slot in, or to give back a reservation made
+        // on a tail read too late: a matter of a few instructions and not of ours to wait for
         free(descriptor);
         return NULL;
       }
 
-      // The producer is gone for good, so the slot is dropped and stepped over
-
-      if (atomic_compare_exchange_strong_explicit(slot, &value, WORM_SLOT_EMPTY, memory_order_release, memory_order_relaxed))
+      if (!WORM_SLOT_FOR(value, position))
       {
-        atomic_compare_exchange_strong_explicit(&queue->head, &position, position + 1, memory_order_relaxed, memory_order_relaxed);
+        // A reservation for no position of this round, left by a producer gone before giving it back:
+        // the slot is freed and the head stays, nothing has been pushed here
+        atomic_compare_exchange_strong_explicit(slot, &value, WORM_SLOT_EMPTY, memory_order_release, memory_order_relaxed);
+        continue;
+      }
+
+      // The producer of this position is gone for good. The position is taken first and the slot freed
+      // after it, as for a message: a free slot at a position the head has not passed yet means to
+      // a producer that its reservation there is a valid one
+
+      if (atomic_compare_exchange_strong_explicit(&queue->head, &position, position + 1, memory_order_acquire, memory_order_relaxed))
+      {
+        atomic_compare_exchange_strong_explicit(slot, &value, WORM_SLOT_EMPTY, memory_order_release, memory_order_relaxed);
       }
 
       position = atomic_load_explicit(&queue->head, memory_order_relaxed);

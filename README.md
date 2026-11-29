@@ -282,8 +282,8 @@ are described in [Documentation/SERVER.md](Documentation/SERVER.md).
 
 `Test/Arena` needs neither the driver nor a server: an anonymous shared mapping
 stands in for ivshmem and `fork` for the peers. It covers the layout and the leases,
-the pools, the queues and the descriptors, and four ways of a peer dying in the
-middle of something — 93 checks in all.
+the pools, the queues and the descriptors, and six ways of a peer dying in the
+middle of something — 111 checks in all.
 
 ```
 cd Test/Arena

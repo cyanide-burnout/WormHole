@@ -143,6 +143,7 @@ extern "C"
 #define WORM_SLOT_RESERVED(value)            ((value) & WORM_SLOT_LOCK)
 #define WORM_SLOT_ENTITY(value)              ((uint32_t)((value) & 0x3f))
 #define WORM_SLOT_DISOWNED(value)            ((value) & ~0x3fULL)
+#define WORM_SLOT_FOR(value, position)       (WORM_SLOT_DISOWNED(value) == WORM_SLOT_RESERVE(position, 0))
 
 #define WORM_BLOCK_NONE               0xffffffff
 #define WORM_BLOCK(tag, number)       (((uint64_t)(tag) << 32) | (uint32_t)(number))

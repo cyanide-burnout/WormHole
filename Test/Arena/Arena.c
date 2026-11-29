@@ -799,9 +799,12 @@ static void TestLock(uint8_t* memory)
   free(hole);
 }
 
-// A producer that is gone holding a slot, whose number is then handed out again
+// A producer that is gone holding a slot, whose number is then handed out again. The variants are
+// where it has stopped: 0 with the tail taken and the slot reserved (a producer before the reservation
+// came first), 1 with the slot reserved and the tail not moved yet, 2 behind a reservation made on a
+// tail read too late by another producer that is gone as well (entity 5, never registered)
 
-static void RunProducer(uint8_t* memory)
+static void RunProducer(uint8_t* memory, int variant)
 {
   struct WormHole* hole;
   struct WormArena* arena;
@@ -835,8 +838,9 @@ static void RunProducer(uint8_t* memory)
 
   slots = (ATOMIC(uint64_t)*)(memory + queue->offset);
 
-  atomic_fetch_add_explicit(&queue->tail, 1, memory_order_relaxed);
-  atomic_store_explicit(slots, WORM_SLOT_RESERVE(0, arena->entity->number), memory_order_release);
+  if (variant == 0)  atomic_fetch_add_explicit(&queue->tail, 1, memory_order_relaxed);
+  if (variant  < 2)  atomic_store_explicit(slots, WORM_SLOT_RESERVE(0, arena->entity->number), memory_order_release);
+  if (variant == 2)  atomic_store_explicit(slots, WORM_SLOT_RESERVE(4, 5), memory_order_release);
 
   // And behind that hole goes a message that is whole
 
@@ -853,7 +857,7 @@ static void RunProducer(uint8_t* memory)
   _exit(0);
 }
 
-static void TestQueueReuse(uint8_t* memory)
+static void TestQueueReuse(uint8_t* memory, int variant)
 {
   int status;
   pid_t child;
@@ -862,14 +866,14 @@ static void TestQueueReuse(uint8_t* memory)
   struct WormArenaCollection* queue;
   struct WormArenaDescriptor* descriptor;
 
-  printf("queue reuse\n");
+  printf("queue reuse, variant %d\n", variant);
 
   child = fork();
 
   if (child == 0)
   {
     //
-    RunProducer(memory);
+    RunProducer(memory, variant);
   }
 
   waitpid(child, &status, 0);
@@ -946,7 +950,15 @@ int main(int count, char** arguments)
 
   memset(memory, 0, ARENA_LENGTH);
 
-  TestQueueReuse(memory);
+  TestQueueReuse(memory, 0);
+
+  memset(memory, 0, ARENA_LENGTH);
+
+  TestQueueReuse(memory, 1);
+
+  memset(memory, 0, ARENA_LENGTH);
+
+  TestQueueReuse(memory, 2);
 
   printf("\n%s\n", failures ? "FAILED" : "PASSED");
 

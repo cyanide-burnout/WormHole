@@ -316,12 +316,20 @@ struct WormArenaDescriptor* PopWormArenaQueue(struct WormArena* arena, struct Wo
 A slot carries no data of its own, only the numbers of the collection and of the
 block, so nothing is copied: the message is the block, and pushing it hands the
 ownership over. The producer is free to release its own descriptor right after the
-push. `-ENOBUFS` means the queue is full, `-EAGAIN` that another producer has taken
-the very same slot and the push is worth trying again.
+push. `-ENOBUFS` means the queue is full, `-EAGAIN` that the slot at the tail holds a
+reservation another producer made on a tail it read too late and is about to give back,
+and the push is worth trying again.
 
-`-EOWNERDEAD` is a different matter. A producer takes a position, marks it with a
-token of its own and only then puts the block in, by an exchange that has to find
-that very token in place. Failing to find it means the lease of this peer has run out
+A producer reserves the slot at the tail with a token of its own, which carries the
+position, before the tail moves past it, and only then puts the block in. So no
+position is ever taken while its slot looks free, and a consumer that finds the slot
+at the head empty can trust the queue to be empty. A producer that runs into a slot
+reserved for the very position of the tail moves the tail on for it; a consumer at
+the head steps over a reservation only when its producer is gone, and takes the
+position before it frees the slot.
+
+`-EOWNERDEAD` is a different matter. The block goes in by an exchange that has to find
+the token of the producer in place. Failing to find it means the lease of this peer has run out
 while it was between the two — stopped by a signal, or on a machine that was paused —
 and everything it was holding has already been given back on its behalf. The
 descriptor it has in hand stands for nothing any more, the block behind it may well
