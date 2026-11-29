@@ -1627,6 +1627,15 @@ struct WormArenaDescriptor* OpenWormArenaDescriptor(struct WormArena* arena, con
     descriptor = AttachWormArenaDescriptor(arena, (struct WormArenaBlock*)value);
   }
 
+  if ((descriptor != NULL) &&
+      (strncmp(descriptor->block->name, name, sizeof(descriptor->block->name)) != 0))
+  {
+    // Freed and taken again since the snapshot, by a message or by another name: holding it proves only
+    // that the block is in use, not that it is still the one asked for
+    ReleaseWormArenaDescriptor(descriptor);
+    descriptor = NULL;
+  }
+
   return descriptor;
 }
 

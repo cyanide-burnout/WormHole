@@ -74,6 +74,7 @@ static void TestArena(uint8_t* memory)
   struct WormArenaCollection* single;
   struct WormArenaDescriptor* descriptor;
   struct WormArenaDescriptor* blocks[POOL_BLOCKS];
+  struct WormArenaBlock* named;
 
   printf("arena\n");
 
@@ -131,7 +132,26 @@ static void TestArena(uint8_t* memory)
   Check(LockWormArenaDescriptor(descriptor, WORM_LOCK_READ, ARENA_TIMEOUT) == 0, "the second descriptor outlives the first one released");
   UnlockWormArenaDescriptor(descriptor);
 
+  // A peer whose map still names the block after it has been freed and taken by a message
+  other = CreateWormArena(hole, "test");
+  Check((other != NULL) && (RegisterWormArenaEntity(other, "viewer", ARENA_LEASE, ARENA_TIMEOUT) == 0) &&
+        (UpdateWormArena(other, ARENA_TIMEOUT) == 0), "a viewer maps the named block");
+
+  named     = descriptor->block;
+  blocks[0] = OpenWormArenaDescriptor(other, "object");
+  Check(blocks[0] != NULL, "the viewer opens the block by its name");
+  ReleaseWormArenaDescriptor(blocks[0]);
   ReleaseWormArenaDescriptor(descriptor);
+
+  descriptor = CreateWormArenaDescriptor(arena, pool, NULL, 8, ARENA_TIMEOUT);
+  blocks[0]  = OpenWormArenaDescriptor(other, "object");
+
+  Check((descriptor != NULL) && (descriptor->block == named), "a message takes the block the name had");
+  Check(blocks[0] == NULL, "a stale name does not open the block taken by the message since");
+
+  ReleaseWormArenaDescriptor(blocks[0]);
+  ReleaseWormArenaDescriptor(descriptor);
+  ReleaseWormArena(other);
 
   printf("pool\n");
 
